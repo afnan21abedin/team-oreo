@@ -360,8 +360,8 @@ def test_night_0_replay_non_money_exact(client: TestClient) -> None:
         if ev["type"] not in MONEY_TYPES:
             assert res.json() == delivery["body"]
         else:
-            # Phase 1 money stub returns APPROVE without applying rules/ledger yet.
-            assert res.json()["decision"] == "APPROVE"
+            # Money events now evaluate through the live rule + feature engine.
+            assert res.json()["decision"] == delivery["body"]["decision"]
 
 
 def test_global_exception_handler_always_returns_json() -> None:

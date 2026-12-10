@@ -3,7 +3,8 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from typing import Any
 
-from app.features.provider import FeatureProvider, NullFeatureProvider
+from app.features.engine import FeatureEngine, HistoryIndex
+from app.features.provider import FeatureProvider
 from app.ledger import AccountState, Ledger
 from app.models import ApiError, MONEY_TYPES, ack_response
 from app.pipeline import RuleEvaluator, run_money_pipeline
@@ -26,6 +27,12 @@ class Session:
     responses_by_seq: dict[int, tuple[int, dict[str, Any]]] = field(default_factory=dict)
     ruleset: dict[str, Any] | None = None
     compiled_ruleset: CompiledRuleset | None = None
+    history_index: HistoryIndex = field(default_factory=HistoryIndex)
+
+    def record_event(self, event: dict[str, Any]) -> None:
+        self.event_log.append(event)
+        self.events_by_seq[event["seq"]] = event
+        self.history_index.sync_from_log(self.event_log)
 
     @property
     def accounts(self) -> dict[str, AccountState]:
@@ -53,7 +60,7 @@ class SessionStore:
         use_fast_path: bool = True,
     ) -> None:
         self._sessions: dict[str, Session] = {}
-        self.feature_provider: FeatureProvider = feature_provider or NullFeatureProvider()
+        self.feature_provider: FeatureProvider = feature_provider or FeatureEngine()
         self.llm_translator: LLMTranslator | None = llm_translator
         self.use_fast_path: bool = use_fast_path
         self.rule_evaluator: RuleEvaluator = rule_evaluator or self._default_evaluate
@@ -100,8 +107,7 @@ class SessionStore:
                 compiled_ruleset=compiled,
             )
             self._sessions[session_id] = session
-            session.event_log.append(event)
-            session.events_by_seq[seq] = event
+            session.record_event(event)
             session.responses_by_seq[seq] = (status, resp)
             return status, resp
 
@@ -119,8 +125,7 @@ class SessionStore:
                     raise ApiError(400, "UNKNOWN_ACCOUNT")
 
             resp = run_money_pipeline(session, event, rule_evaluator=self.rule_evaluator)
-            session.event_log.append(event)
-            session.events_by_seq[seq] = event
+            session.record_event(event)
             session.responses_by_seq[seq] = (200, resp)
             return 200, resp
 
@@ -139,8 +144,7 @@ class SessionStore:
                 # Per Rule Language §1.8: previous ruleset stays in force; seq still consumed.
                 status, resp = 422, {"error": "COMPILATION_FAILED"}
 
-            session.event_log.append(event)
-            session.events_by_seq[seq] = event
+            session.record_event(event)
             session.responses_by_seq[seq] = (status, resp)
             return status, resp
 
@@ -151,8 +155,7 @@ class SessionStore:
                 events_by_seq=session.events_by_seq,
             )
 
-        session.event_log.append(event)
-        session.events_by_seq[seq] = event
+        session.record_event(event)
         resp = ack_response()
         session.responses_by_seq[seq] = (200, resp)
         return 200, resp
