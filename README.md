@@ -91,13 +91,3 @@ curl https://<your-deployed-url>/health
 python tests/replay.py --url https://<your-deployed-url>
 python tests/load_test.py --url https://<your-deployed-url> --sessions 20 --burst 30
 ```
-
-## Pre-10:00 PM Submission Checklist
-
-- [ ] Public HTTPS base URL deployed (`GET /health` returns `200 {"status":"ok"}` within seconds).
-- [ ] LLM API key configured as a secret env var (never committed to Git).
-- [ ] `python tests/replay.py --url https://<your-deployed-url>` passes **100%**.
-- [ ] `python tests/load_test.py --url https://<your-deployed-url>` passes (`p99 < 2s`, `0` 5xx, `0` overdrafts).
-- [ ] Always-on tier OR external keep-alive monitor (e.g., UptimeRobot / Cron-Job pinging `GET /health` every 5 min) active until **12 Dec, 10:00 PM BST**.
-- [ ] GitHub repo (`https://github.com/afnan21abedin/team-oreo`) public or shared with organizers, CI green.
-- [ ] Short explanation video recorded (tie-break) and submission form completed before **10:00 PM**.
