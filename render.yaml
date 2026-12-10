@@ -1,0 +1,18 @@
+services:
+  - type: web
+    name: night-watch-oreo
+    runtime: docker
+    plan: starter
+    healthCheckPath: /health
+    numInstances: 1
+    envVars:
+      - key: PORT
+        value: "8000"
+      - key: NIGHT_WATCH_LLM_PROVIDER
+        value: gemini
+      - key: GEMINI_API_KEY
+        sync: false
+      - key: OPENAI_API_KEY
+        sync: false
+      - key: LLM_MODEL
+        value: gemini-2.5-flash

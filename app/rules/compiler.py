@@ -229,9 +229,122 @@ _VALID_FAILED_LOGIN_WINDOWS: dict[int, str] = {
 }
 
 
+_VALID_OUT_SUM_WINDOWS: dict[int, str] = {
+    15: "f.out_sum_15m",
+    30: "f.out_sum_30m",
+    60: "f.out_sum_60m",
+    90: "f.out_sum_90m",
+}
+
+_VALID_CARD_COUNT_WINDOWS: dict[int, str] = {
+    5: "f.card_cnt_5m",
+    10: "f.card_count_10m",
+    15: "f.card_txn_15m",
+    30: "f.card_30m",
+}
+
+_SEGMENT_WORDS: dict[str, str] = {
+    "student": "STUDENT",
+    "salaried": "SALARIED",
+    "business": "BUSINESS",
+    "elderly": "ELDERLY",
+    "expat family": "EXPAT_FAMILY",
+    "general": "GENERAL",
+}
+
+
+def _parse_typed_literal(raw: str) -> tuple[bool, Any]:
+    """Parse a literal value honoring §1.7 explicit type markers."""
+    s = raw.strip().rstrip(".,;")
+    m_num = re.fullmatch(r"the\s+number\s+(-?\d+)", s, re.I)
+    if m_num:
+        return True, int(m_num.group(1))
+    m_str = re.fullmatch(r'the\s+string\s+"((?:\\.|[^"\\])*)"', s, re.I)
+    if m_str:
+        return True, json.loads(f'"{m_str.group(1)}"')
+    m_q = re.fullmatch(r'"((?:\\.|[^"\\])*)"', s)
+    if m_q:
+        return True, json.loads(f'"{m_q.group(1)}"')
+    if s.lower() == "true":
+        return True, True
+    if s.lower() == "false":
+        return True, False
+    if s.lower() == "null":
+        return True, None
+    if re.fullmatch(r"-?\d+", s):
+        return True, int(s)
+    return False, None
+
+
+def _parse_quoted_list(raw: str) -> list[str] | None:
+    s = raw.strip().rstrip(".,;")
+    if not s:
+        return []
+    matches = re.findall(r'"((?:\\.|[^"\\])*)"', s)
+    if not matches:
+        return None
+    # Verify nothing non-separator remains outside quoted items
+    stripped = re.sub(r'"(?:\\.|[^"\\])*"', "", s)
+    if re.sub(r"[\s,;]|(?:\band\b|\bor\b)", "", stripped, flags=re.I):
+        return None
+    return [json.loads(f'"{m}"') for m in matches]
+
+
+def _parse_predicate_on_fact(fact: str, pred: str) -> dict[str, Any] | None:
+    p = pred.strip().rstrip(".,;")
+    low = p.lower()
+
+    if re.fullmatch(r"(?:is\s+)?missing\s+or\s+null", low):
+        return {"fact": fact, "op": "is_missing", "value": None}
+
+    if "one of an empty list of values" in low:
+        return {"fact": fact, "op": "in", "value": []}
+    if "none of an empty list of values" in low:
+        return {"fact": fact, "op": "not_in", "value": []}
+
+    m_ca = re.fullmatch(r"contains\s+any\s+of\s+these,\s*ignoring\s+case\s*:\s*(.+)", p, re.I)
+    if m_ca:
+        lst = _parse_quoted_list(m_ca.group(1))
+        if lst is not None:
+            return {"fact": fact, "op": "contains_any", "value": lst}
+
+    m_in = re.fullmatch(r"(?:is\s+)?one\s+of(?:\s+these)?\s*:\s*(.+)", p, re.I)
+    if m_in:
+        lst = _parse_quoted_list(m_in.group(1))
+        if lst is not None:
+            return {"fact": fact, "op": "in", "value": lst}
+        nums = [x.strip() for x in m_in.group(1).split(",") if x.strip()]
+        if nums and all(re.fullmatch(r"-?\d+", x) for x in nums):
+            return {"fact": fact, "op": "in", "value": [int(x) for x in nums]}
+
+    m_nin = re.fullmatch(r"(?:is\s+)?none\s+of(?:\s+these)?\s*:\s*(.+)", p, re.I)
+    if m_nin:
+        lst = _parse_quoted_list(m_nin.group(1))
+        if lst is not None:
+            return {"fact": fact, "op": "not_in", "value": lst}
+
+    m_neq = re.fullmatch(r"(?:is\s+not\s+equal\s+to|is\s+something\s+other\s+than)\s+(.+)", p, re.I)
+    if m_neq:
+        ok, val = _parse_typed_literal(m_neq.group(1))
+        if ok:
+            return {"fact": fact, "op": "neq", "value": val}
+
+    m_eq = re.fullmatch(r"(?:equals|is\s+equal\s+to|is)\s+(.+)", p, re.I)
+    if m_eq:
+        ok, val = _parse_typed_literal(m_eq.group(1))
+        if ok:
+            return {"fact": fact, "op": "eq", "value": val}
+
+    bound = _parse_numeric_bound(re.sub(r"^is\s+", "", p, flags=re.I))
+    if bound:
+        return {"fact": fact, "op": bound[0], "value": bound[1]}
+
+    return None
+
+
 def _parse_numeric_bound(expr: str) -> tuple[str, int] | None:
     s = expr.strip()
-    unit = r"(?:Taka|minutes|times|days)"
+    unit = r"(?:Taka|minutes|times|days|percent|%)"
     m = re.fullmatch(rf"(-?\d+)(?:\s+{unit})?\s+or\s+more(?:\s+{unit})?", s, re.I)
     if m:
         return "gte", int(m.group(1))
@@ -256,8 +369,15 @@ def _parse_numeric_bound(expr: str) -> tuple[str, int] | None:
 def _parse_atomic_clause(clause: str) -> dict[str, Any] | None:
     s = clause.strip().rstrip(".,;")
     s = re.sub(r"^(?:and|or)\s+", "", s, flags=re.I).strip()
+    low = s.lower()
 
-    # 1. SIM swap recency: f.mins_since_sim_swap
+    # Empty condition groups (§1.7)
+    if "all of an empty list of conditions" in low:
+        return {"all": []}
+    if "any of an empty list of conditions" in low:
+        return {"any": []}
+
+    # 1. SIM swap / device change / reset / login / fail / out recency
     m = re.fullmatch(
         r"(?:the\s+customer'?s\s+(?:latest\s+)?|their\s+(?:latest\s+)?)SIM\s+(?:was\s+swapped|swap\s+was)\s+(.+)",
         s,
@@ -268,7 +388,37 @@ def _parse_atomic_clause(clause: str) -> dict[str, Any] | None:
         if bound:
             return {"fact": "f.mins_since_sim_swap", "op": bound[0], "value": bound[1]}
 
-    # 2. New payee transfer: counterparty.is_new == true
+    m = re.fullmatch(
+        r"(?:the\s+customer'?s\s+|their\s+)?(?:latest\s+)?device\s+change\s+was\s+(.+)",
+        s,
+        re.I,
+    )
+    if m:
+        bound = _parse_numeric_bound(m.group(1))
+        if bound:
+            return {"fact": "f.mins_since_device_change", "op": bound[0], "value": bound[1]}
+
+    m = re.fullmatch(
+        r"(?:the\s+customer'?s\s+|their\s+)?(?:latest\s+)?password\s+reset\s+was\s+(.+)",
+        s,
+        re.I,
+    )
+    if m:
+        bound = _parse_numeric_bound(m.group(1))
+        if bound:
+            return {"fact": "f.mins_since_reset", "op": bound[0], "value": bound[1]}
+
+    m = re.fullmatch(
+        r"(?:the\s+customer\s+)?added\s+this\s+payee\s+as\s+a\s+beneficiary\s+(.+)",
+        s,
+        re.I,
+    )
+    if m:
+        bound = _parse_numeric_bound(m.group(1))
+        if bound:
+            return {"fact": "counterparty.mins_since_beneficiary_add", "op": bound[0], "value": bound[1]}
+
+    # 2. New payee transfer / confirmed fraud / geo_is_home / first_seen_days
     if re.fullmatch(
         r"it'?s\s+a\s+transfer\s+to\s+a\s+payee\s+(?:they\s+have|this\s+customer\s+has|the\s+customer\s+has)\s+never\s+paid\s+before",
         s,
@@ -276,14 +426,132 @@ def _parse_atomic_clause(clause: str) -> dict[str, Any] | None:
     ):
         return {"fact": "counterparty.is_new", "op": "eq", "value": True}
 
-    # 3. Amount comparison: event.amount
-    m = re.fullmatch(r"(?:the\s+)?amount\s+is\s+(.+)", s, re.I)
+    m = re.fullmatch(r"whether\s+the\s+payee\s+is\s+new\s+(.+)", s, re.I)
+    if m:
+        return _parse_predicate_on_fact("counterparty.is_new", m.group(1))
+
+    if re.fullmatch(r"(?:the\s+)?payee\s+is\s+a\s+confirmed\s+fraudster", s, re.I):
+        return {"fact": "counterparty.confirmed_fraud", "op": "eq", "value": True}
+
+    m = re.fullmatch(r"(?:the\s+)?payee\s+was\s+first\s+paid\s+(.+)", s, re.I)
     if m:
         bound = _parse_numeric_bound(m.group(1))
         if bound:
-            return {"fact": "event.amount", "op": bound[0], "value": bound[1]}
+            return {"fact": "counterparty.first_seen_days", "op": bound[0], "value": bound[1]}
 
-    # 4. Outgoing payment count in window: f.out_count_{N}m / f.out_cnt_60m
+    if re.fullmatch(r"(?:the\s+)?event\s+is\s+in\s+the\s+customer'?s\s+home\s+(?:city|geo)", s, re.I):
+        return {"fact": "txn.geo_is_home", "op": "eq", "value": True}
+    if re.fullmatch(r"(?:the\s+)?event\s+is\s+outside\s+the\s+customer'?s\s+home\s+(?:city|geo)", s, re.I):
+        return {"fact": "txn.geo_is_home", "op": "eq", "value": False}
+
+    # 3. Amount / balance / hour / monthly pct / dormancy / account age
+    m = re.fullmatch(r"(?:the\s+)?amount\s+(.+)", s, re.I)
+    if m:
+        res = _parse_predicate_on_fact("event.amount", m.group(1))
+        if res:
+            return res
+
+    m = re.fullmatch(r"(?:the\s+)?available\s+balance\s+(?:before\s+this\s+event\s+)?(.+)", s, re.I)
+    if m:
+        res = _parse_predicate_on_fact("account.balance", m.group(1))
+        if res:
+            return res
+
+    m = re.fullmatch(r"(?:the\s+)?Dhaka\s+hour\s+(.+)", s, re.I)
+    if m:
+        res = _parse_predicate_on_fact("txn.hour", m.group(1))
+        if res:
+            return res
+
+    m = re.fullmatch(
+        r"(?:the\s+)?amount\s+as\s+a\s+percentage\s+of\s+the\s+customer'?s\s+monthly\s+average\s+(.+)",
+        s,
+        re.I,
+    )
+    if m:
+        res = _parse_predicate_on_fact("txn.amount_pct_of_monthly_avg", m.group(1))
+        if res:
+            return res
+
+    m = re.fullmatch(r"(?:the\s+)?customer\s+(?:was\s+)?last\s+active\s+(.+)", s, re.I)
+    if m:
+        bound = _parse_numeric_bound(m.group(1))
+        if bound:
+            return {"fact": "event.customer.last_active_days", "op": bound[0], "value": bound[1]}
+
+    m = re.fullmatch(r"(?:the\s+)?account\s+age\s+(.+)", s, re.I)
+    if m:
+        res = _parse_predicate_on_fact("event.customer.account_age_days", m.group(1))
+        if res:
+            return res
+
+    # 4. Published enum shorthands (rail, segment, age_band, entry_mode, event.type)
+    m = re.fullmatch(r"(?:it\s+is\s+)?sent\s+by\s+(NPSB|BEFTN|RTGS|INTERNAL)", s, re.I)
+    if m:
+        return {"fact": "event.rail", "op": "eq", "value": m.group(1).upper()}
+    if re.fullmatch(r"it\s+is\s+an\s+internal\s+transfer", s, re.I):
+        return {"fact": "event.rail", "op": "eq", "value": "INTERNAL"}
+    m = re.fullmatch(r"(?:the\s+)?(?:transfer\s+)?rail\s+(.+)", s, re.I)
+    if m:
+        res = _parse_predicate_on_fact("event.rail", m.group(1))
+        if res:
+            return res
+
+    m = re.fullmatch(
+        r"(?:the\s+)?customer\s+is\s+(?:an?\s+)?(elderly|student|salaried|business|expat\s+family|general)\s+customer",
+        s,
+        re.I,
+    )
+    if m:
+        seg = _SEGMENT_WORDS[re.sub(r"\s+", " ", m.group(1).lower())]
+        return {"fact": "event.customer.segment", "op": "eq", "value": seg}
+
+    if re.fullmatch(r"(?:the\s+)?customer\s+is\s+aged\s+60\s+or\s+more", s, re.I):
+        return {"fact": "event.customer.age_band", "op": "eq", "value": "60+"}
+
+    if re.fullmatch(r"it\s+is\s+an\s+online\s+card\s+payment", s, re.I):
+        return {"fact": "event.entry_mode", "op": "eq", "value": "ONLINE"}
+    if re.fullmatch(r"it\s+is\s+a\s+POS\s+card\s+payment", s, re.I):
+        return {"fact": "event.entry_mode", "op": "eq", "value": "POS"}
+
+    # 5. Open text event fields: memo, merchant.country, merchant.category, biller_category, geo
+    m = re.fullmatch(r"(?:the\s+)?memo\s+(.+)", s, re.I)
+    if m:
+        res = _parse_predicate_on_fact("event.memo", m.group(1))
+        if res:
+            return res
+
+    m = re.fullmatch(r"(?:the\s+)?merchant'?s?\s+country\s+(.+)", s, re.I)
+    if m:
+        res = _parse_predicate_on_fact("event.merchant.country", m.group(1))
+        if res:
+            return res
+
+    m = re.fullmatch(r"(?:the\s+)?merchant'?s?\s+category\s+(.+)", s, re.I)
+    if m:
+        res = _parse_predicate_on_fact("event.merchant.category", m.group(1))
+        if res:
+            return res
+
+    m = re.fullmatch(r"(?:the\s+)?biller\s+category\s+(.+)", s, re.I)
+    if m:
+        res = _parse_predicate_on_fact("event.biller_category", m.group(1))
+        if res:
+            return res
+
+    m = re.fullmatch(r"(?:the\s+)?last\s+password\s+reset\s+method\s+(.+)", s, re.I)
+    if m:
+        res = _parse_predicate_on_fact("f.last_reset_method", m.group(1))
+        if res:
+            return res
+
+    m = re.fullmatch(r"(?:the\s+)?last\s+transfer\s+memo\s+(.+)", s, re.I)
+    if m:
+        res = _parse_predicate_on_fact("f.last_memo", m.group(1))
+        if res:
+            return res
+
+    # 6. Historical count/sum/distinct features (including exact window allow-lists!)
     m = re.fullmatch(
         r"(?:the|this)\s+account\s+(?:has\s+already\s+sent|already\s+made)\s+(.+?)\s+outgoing\s+payments?\s*\([^)]+\)\s+in\s+the\s+(\d+)\s+minutes\s+before\s+this\s+(?:one|event)",
         s,
@@ -296,7 +564,24 @@ def _parse_atomic_clause(clause: str) -> dict[str, Any] | None:
             fact = _VALID_OUT_COUNT_WINDOWS.get(window, f"undefined.out_count_{window}m")
             return {"fact": fact, "op": bound[0], "value": bound[1]}
 
-    # 5. Failed logins in window: f.failed_logins_{N}m / f.failed_25m
+    m = re.fullmatch(
+        r"(?:the\s+)?total\s+outgoing\s+payments?\s*\([^)]+\)\s+from\s+(?:the|this)\s+account\s+in\s+the\s+(\d+)\s+minutes\s+before\s+this\s+(?:one|event)\s+(?:including\s+this\s+event\s+)?(.+)",
+        s,
+        re.I,
+    )
+    if m:
+        window = int(m.group(1))
+        inc = "including this event" in low
+        bound = _parse_numeric_bound(re.sub(r"^is\s+", "", m.group(2), flags=re.I))
+        if bound:
+            if inc and window == 30:
+                fact = "f.out_sum_30m_inc"
+            elif not inc and window in _VALID_OUT_SUM_WINDOWS:
+                fact = _VALID_OUT_SUM_WINDOWS[window]
+            else:
+                fact = f"undefined.out_sum_{window}m"
+            return {"fact": fact, "op": bound[0], "value": bound[1]}
+
     m = re.fullmatch(
         r"(?:the\s+customer|they)\s+has\s+failed\s+to\s+log\s+in\s+(.+?)\s+in\s+the\s+(\d+)\s+minutes\s+before\s+this\s+(?:one|event)",
         s,
@@ -309,44 +594,195 @@ def _parse_atomic_clause(clause: str) -> dict[str, Any] | None:
             fact = _VALID_FAILED_LOGIN_WINDOWS.get(window, f"undefined.failed_logins_{window}m")
             return {"fact": fact, "op": bound[0], "value": bound[1]}
 
+    m = re.fullmatch(
+        r"(?:the|this)\s+card\s+had\s+(.+?)\s+small\s+card\s+payments?\s+in\s+the\s+10\s+minutes\s+before\s+this\s+(?:one|event)",
+        s,
+        re.I,
+    )
+    if m:
+        bound = _parse_numeric_bound(m.group(1))
+        if bound:
+            return {"fact": "f.small_card_10m", "op": bound[0], "value": bound[1]}
+
+    m = re.fullmatch(
+        r"(?:the|this)\s+card\s+had\s+(.+?)\s+earlier\s+card\s+payments?\s+in\s+the\s+(\d+)\s+minutes\s+before\s+this\s+(?:one|event)",
+        s,
+        re.I,
+    )
+    if m:
+        bound = _parse_numeric_bound(m.group(1))
+        window = int(m.group(2))
+        if bound:
+            fact = _VALID_CARD_COUNT_WINDOWS.get(window, f"undefined.card_count_{window}m")
+            return {"fact": fact, "op": bound[0], "value": bound[1]}
+
+    m = re.fullmatch(
+        r"(?:the\s+)?number\s+of\s+different\s+MFS\s+agents\s+used\s+by\s+(?:the|this)\s+account\s+in\s+the\s+90\s+minutes\s+before\s+this\s+event\s+\(including\s+this\s+event\)\s+(.+)",
+        s,
+        re.I,
+    )
+    if m:
+        res = _parse_predicate_on_fact("f.agents_90m", m.group(1))
+        if res:
+            return res
+
+    m = re.fullmatch(
+        r"(?:the\s+)?number\s+of\s+different\s+senders\s+to\s+this\s+payee\s+in\s+the\s+(\d+)\s+minutes\s+before\s+this\s+event\s+\(including\s+this\s+event\)\s+(.+)",
+        s,
+        re.I,
+    )
+    if m:
+        window = int(m.group(1))
+        fact = {15: "f.senders_15m", 30: "f.cp_senders_30m", 60: "f.senders_to_cp_60m"}.get(
+            window, f"undefined.senders_{window}m"
+        )
+        res = _parse_predicate_on_fact(fact, m.group(2))
+        if res:
+            return res
+
+    m = re.fullmatch(
+        r"(?:the\s+)?number\s+of\s+earlier\s+different\s+payers\s+to\s+this\s+payee\s+in\s+the\s+60\s+minutes\s+before\s+this\s+event\s+(.+)",
+        s,
+        re.I,
+    )
+    if m:
+        res = _parse_predicate_on_fact("f.payers_60m", m.group(1))
+        if res:
+            return res
+
+    m = re.fullmatch(
+        r"(?:the\s+)?number\s+of\s+different\s+customers\s+on\s+this\s+device\s+in\s+the\s+60\s+minutes\s+before\s+this\s+event\s+(.+)",
+        s,
+        re.I,
+    )
+    if m:
+        res = _parse_predicate_on_fact("f.dev_people_60m", m.group(1))
+        if res:
+            return res
+
+    # 7. Explicitly undefined concepts (must compile to undefined.* so they evaluate as missing)
+    m = re.fullmatch(r"(?:the\s+)?(?:customer'?s\s+)?risk\s+score\s+(.+)", s, re.I)
+    if m:
+        res = _parse_predicate_on_fact("undefined.risk_score", m.group(1))
+        if res:
+            return res
+
     return None
+
+
+def _split_top_level(text: str, sep_char: str = ",") -> list[str]:
+    parts: list[str] = []
+    depth = 0
+    in_quotes = False
+    buf: list[str] = []
+    i = 0
+    while i < len(text):
+        ch = text[i]
+        if ch == '"' and (i == 0 or text[i - 1] != "\\"):
+            in_quotes = not in_quotes
+        elif not in_quotes:
+            if ch == "(":
+                depth += 1
+            elif ch == ")":
+                depth = max(0, depth - 1)
+            elif ch == sep_char and depth == 0:
+                parts.append("".join(buf).strip())
+                buf = []
+                i += 1
+                continue
+        buf.append(ch)
+        i += 1
+    if buf:
+        parts.append("".join(buf).strip())
+    return parts
 
 
 def _parse_condition_clause(cond_text: str) -> dict[str, Any] | None:
     s = cond_text.strip().rstrip(".,;")
 
+    # Negation over the whole remaining group (§1.7)
+    m_not = re.match(r"^it\s+is\s+not\s+the\s+case\s+that\s+(.+)$", s, re.I)
+    if m_not:
+        inner = _parse_condition_clause(m_not.group(1))
+        return {"not": inner} if inner is not None else None
+
+    # "any one of these: ..." / "any of these: ..."
+    m_any_list = re.match(r"^any(?:\s+one)?\s+of\s+these\s*:\s*(.+)$", s, re.I)
+    if m_any_list:
+        parts = _split_top_level(m_any_list.group(1), ";")
+        if len(parts) == 1:
+            parts = _split_top_level(m_any_list.group(1), ",")
+        children: list[dict[str, Any]] = []
+        for part in parts:
+            cleaned = re.sub(r"^(?:or|and)\s+", "", part, flags=re.I).strip()
+            c = _parse_condition_clause(cleaned)
+            if c is None:
+                return None
+            children.append(c)
+        return {"any": children}
+
     # Strip leading "three things come together:" / "all of these:"
     m_list = re.match(
-        r"^(?:(?:two|three|four|five|\d+)\s+things\s+come\s+together|all\s+of\s+these)\s*:\s*(.+)$",
+        r"^(?:(?:two|three|four|five|\d+)\s+things(?:\s+come\s+together)?|all\s+of\s+these)\s*:\s*(.+)$",
         s,
         re.I,
     )
     if m_list:
         s = m_list.group(1).strip()
 
-    # Check "either X or Y" at this level (avoid splitting on "or more" / "or less"
-    # and ignore "or" inside parenthetical lists like "(transfers, ... or bill payments)")
-    if re.match(r"^either\s+", s, re.I):
-        inner = re.sub(r"^either\s+", "", s, count=1, flags=re.I)
+    # Check "both X and Y" at top level
+    if re.match(r"^both\s+", s, re.I):
+        inner = re.sub(r"^both\s+", "", s, count=1, flags=re.I)
         depth = 0
-        split_idx: int | None = None
+        in_quotes = False
         i = 0
         while i < len(inner):
             ch = inner[i]
-            if ch == "(":
-                depth += 1
-            elif ch == ")":
-                depth = max(0, depth - 1)
-            elif depth == 0:
-                m_or = re.match(r"\s+or\s+(?!(?:more|less)\b)", inner[i:], re.I)
-                if m_or:
-                    split_idx = i
-                    sep_len = m_or.end()
-                    break
+            if ch == '"' and (i == 0 or inner[i - 1] != "\\"):
+                in_quotes = not in_quotes
+            elif not in_quotes:
+                if ch == "(":
+                    depth += 1
+                elif ch == ")":
+                    depth = max(0, depth - 1)
+                elif depth == 0:
+                    m_and = re.match(r",?\s+and\s+", inner[i:], re.I)
+                    if m_and:
+                        left = _parse_condition_clause(inner[:i])
+                        right = _parse_condition_clause(inner[i + m_and.end() :])
+                        if left and right:
+                            return {"all": [left, right]}
+            i += 1
+        return None
+
+    # Check "either X or Y" at this level (avoid splitting on "or more" / "or less"
+    # and ignore "or" inside parenthetical lists or quotes)
+    if re.match(r"^either\s+", s, re.I):
+        inner = re.sub(r"^either\s+", "", s, count=1, flags=re.I)
+        depth = 0
+        in_quotes = False
+        split_idx: int | None = None
+        sep_len = 0
+        i = 0
+        while i < len(inner):
+            ch = inner[i]
+            if ch == '"' and (i == 0 or inner[i - 1] != "\\"):
+                in_quotes = not in_quotes
+            elif not in_quotes:
+                if ch == "(":
+                    depth += 1
+                elif ch == ")":
+                    depth = max(0, depth - 1)
+                elif depth == 0:
+                    m_or = re.match(r",?\s+or\s+(?!(?:more|less|null)\b)", inner[i:], re.I)
+                    if m_or:
+                        split_idx = i
+                        sep_len = m_or.end()
+                        break
             i += 1
         if split_idx is not None:
-            left = _parse_atomic_clause(inner[:split_idx])
-            right = _parse_atomic_clause(inner[split_idx + sep_len :])
+            left = _parse_condition_clause(inner[:split_idx])
+            right = _parse_condition_clause(inner[split_idx + sep_len :])
             if left and right:
                 return {"any": [left, right]}
         return None
@@ -361,22 +797,15 @@ def _parse_condition_clause(cond_text: str) -> dict[str, Any] | None:
             return {"all": [*children, tail_cond]}
         return None
 
-    # Split comma-separated conjunctions outside parentheses
-    parts: list[str] = []
-    depth = 0
-    buf: list[str] = []
-    for ch in s:
-        if ch == "(":
-            depth += 1
-        elif ch == ")":
-            depth = max(0, depth - 1)
-        if ch == "," and depth == 0:
-            parts.append("".join(buf).strip())
-            buf = []
-        else:
-            buf.append(ch)
-    if buf:
-        parts.append("".join(buf).strip())
+    # First try as a single atomic clause (preserves commas inside "contains any of these, ignoring case: \"a\", \"b\"")
+    atomic = _parse_atomic_clause(s)
+    if atomic is not None:
+        return atomic
+
+    # Split semicolon-separated or comma-separated conjunctions outside quotes/parens
+    parts = _split_top_level(s, ";")
+    if len(parts) == 1:
+        parts = _split_top_level(s, ",")
 
     if len(parts) > 1:
         parsed_children: list[dict[str, Any]] = []
@@ -388,7 +817,7 @@ def _parse_condition_clause(cond_text: str) -> dict[str, Any] | None:
             parsed_children.append(child)
         return {"all": parsed_children}
 
-    return _parse_atomic_clause(s)
+    return None
 
 
 def _parse_outcome_fragment(outcome_text: str) -> tuple[str, str, bool] | None:

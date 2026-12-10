@@ -1,0 +1,30 @@
+name: Night Watch CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: pip
+
+      - name: Install dependencies
+        run: pip install -r requirements.txt
+
+      - name: Run full pytest suite (Phases 1-6)
+        run: pytest -v
+
+      - name: Run Night 0 wave replay harness
+        run: python tests/replay.py
+
+      - name: Run load test (20 sessions x 30 bursts)
+        run: python tests/load_test.py --sessions 20 --burst 30
