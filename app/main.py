@@ -1,18 +1,34 @@
 from __future__ import annotations
 
+import logging
+import time
+
 from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
 from app.models import ApiError
+from app.ordering import OrderingManager, SESSION_RETENTION_SECONDS
 from app.session import SessionStore
 from app.validation import parse_raw_json_object, validate_event
 
+logger = logging.getLogger("night_watch")
+if not logger.handlers:
+    logging.basicConfig(
+        level=logging.INFO,
+        format="%(asctime)s %(levelname)s %(name)s %(message)s",
+    )
 
-def create_app() -> FastAPI:
+
+def create_app(
+    store: SessionStore | None = None,
+    retention_seconds: float = SESSION_RETENTION_SECONDS,
+) -> FastAPI:
     app = FastAPI(title="Night Watch", docs_url=None, redoc_url=None)
-    store = SessionStore()
-    app.state.store = store
+    session_store = store or SessionStore()
+    ordering = OrderingManager(session_store, retention_seconds=retention_seconds)
+    app.state.store = session_store
+    app.state.ordering = ordering
 
     @app.exception_handler(ApiError)
     async def handle_api_error(_request: Request, exc: ApiError) -> JSONResponse:
@@ -29,8 +45,9 @@ def create_app() -> FastAPI:
 
     @app.exception_handler(Exception)
     async def handle_unexpected_exception(
-        _request: Request, _exc: Exception
+        request: Request, exc: Exception
     ) -> JSONResponse:
+        logger.exception("Unhandled exception on %s %s", request.method, request.url.path)
         return JSONResponse(
             status_code=500,
             content={"error": "INTERNAL_ERROR"},
@@ -42,11 +59,33 @@ def create_app() -> FastAPI:
 
     @app.post("/decide")
     async def decide(request: Request) -> JSONResponse:
-        raw_body = await request.body()
-        event = parse_raw_json_object(raw_body)
-        validate_event(event)
-        status_code, body = store.handle_event(event)
-        return JSONResponse(status_code=status_code, content=body)
+        started = time.perf_counter()
+        session_id = "-"
+        seq: object = "-"
+        event_type = "-"
+        status_code = 500
+        try:
+            raw_body = await request.body()
+            event = parse_raw_json_object(raw_body)
+            session_id = str(event.get("session_id", "-"))
+            seq = event.get("seq", "-")
+            event_type = str(event.get("type", "-"))
+            validate_event(event)
+            status_code, body = await ordering.dispatch(event)
+            return JSONResponse(status_code=status_code, content=body)
+        except ApiError as exc:
+            status_code = exc.status_code
+            raise
+        finally:
+            latency_ms = (time.perf_counter() - started) * 1000.0
+            logger.info(
+                "decide session=%s seq=%s type=%s status=%s latency_ms=%.2f",
+                session_id,
+                seq,
+                event_type,
+                status_code,
+                latency_ms,
+            )
 
     return app
 
