@@ -3,32 +3,32 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from typing import Any
 
+from app.ledger import AccountState, Ledger
 from app.models import ApiError, MONEY_TYPES, ack_response
-
-
-@dataclass
-class AccountState:
-    account_id: str
-    customer_id: str
-    balance: int
-    frozen: bool = False
+from app.pipeline import RuleEvaluator, default_rule_stub, run_money_pipeline
 
 
 @dataclass
 class Session:
     session_id: str
     config: dict[str, Any]
-    accounts: dict[str, AccountState]
+    ledger: Ledger
     event_log: list[dict[str, Any]] = field(default_factory=list)
+    events_by_seq: dict[int, dict[str, Any]] = field(default_factory=dict)
     responses_by_seq: dict[int, tuple[int, dict[str, Any]]] = field(default_factory=dict)
     ruleset: dict[str, Any] | None = None
+
+    @property
+    def accounts(self) -> dict[str, AccountState]:
+        return self.ledger.accounts
 
 
 class SessionStore:
     """In-memory per-session state container (single worker process)."""
 
-    def __init__(self) -> None:
+    def __init__(self, rule_evaluator: RuleEvaluator = default_rule_stub) -> None:
         self._sessions: dict[str, Session] = {}
+        self.rule_evaluator: RuleEvaluator = rule_evaluator
 
     def clear(self) -> None:
         self._sessions.clear()
@@ -37,29 +37,26 @@ class SessionStore:
         return self._sessions.get(session_id)
 
     def handle_event(self, event: dict[str, Any]) -> tuple[int, dict[str, Any]]:
-        """Phase 1 dispatcher: session lifecycle, account checks, ACK & money stub."""
+        """Dispatch a validated event into its session's ledger and decision pipeline."""
         session_id: str = event["session_id"]
         seq: int = event["seq"]
         event_type: str = event["type"]
 
         if event_type == "SESSION_START":
             cfg = event["config"]
-            accounts = {
-                a["account_id"]: AccountState(
-                    account_id=a["account_id"],
-                    customer_id=a["customer_id"],
-                    balance=a["balance"],
-                )
-                for a in cfg["accounts"]
-            }
+            ledger = Ledger(
+                accounts_cfg=cfg["accounts"],
+                hold_capacity_per_hour=cfg["hold_capacity_per_hour"],
+            )
             session = Session(
                 session_id=session_id,
                 config=cfg,
-                accounts=accounts,
+                ledger=ledger,
                 ruleset=cfg["rules"],
             )
             self._sessions[session_id] = session
             session.event_log.append(event)
+            session.events_by_seq[seq] = event
             resp = ack_response()
             session.responses_by_seq[seq] = (200, resp)
             return 200, resp
@@ -70,32 +67,30 @@ class SessionStore:
 
         if event_type in MONEY_TYPES:
             account_id = event["account_id"]
-            if account_id not in session.accounts:
+            if not session.ledger.has_account(account_id):
                 raise ApiError(400, "UNKNOWN_ACCOUNT")
             if event_type == "TRANSFER" and event["rail"] == "INTERNAL":
                 cp_id = event["counterparty"]["account_id"]
-                if cp_id not in session.accounts:
+                if not session.ledger.has_account(cp_id):
                     raise ApiError(400, "UNKNOWN_ACCOUNT")
 
-            # Phase 1 temporary stub: NO money mutations, NO rules yet.
+            resp = run_money_pipeline(session, event, rule_evaluator=self.rule_evaluator)
             session.event_log.append(event)
-            resp: dict[str, Any] = {
-                "decision": "APPROVE",
-                "reason_codes": ["NONE"],
-                "matched_rules": [],
-                "actions": [],
-                "balance_after": session.accounts[account_id].balance,
-                "explanation": "Phase 1 stub approval (money logic and rules not enabled yet).",
-            }
+            session.events_by_seq[seq] = event
             session.responses_by_seq[seq] = (200, resp)
             return 200, resp
 
-        # All other valid non-money events: store placeholder rules on RULES_UPDATE,
-        # record in event_log, and return exact plain ACK.
         if event_type == "RULES_UPDATE":
             session.ruleset = event["rules"]
+        elif event_type == "ANALYST_VERDICT":
+            session.ledger.apply_analyst_verdict(
+                ref_seq=event["ref_seq"],
+                verdict=event["verdict"],
+                events_by_seq=session.events_by_seq,
+            )
 
         session.event_log.append(event)
+        session.events_by_seq[seq] = event
         resp = ack_response()
         session.responses_by_seq[seq] = (200, resp)
         return 200, resp
